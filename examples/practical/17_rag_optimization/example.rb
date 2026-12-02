@@ -40,8 +40,8 @@ TRUTH_EMBED = embed(GROUND_TRUTH, "text-embedding-3-small")
 # Initialize an empty PBB space for our RAG
 space = FlexCartesian.new({
   chunk_size: [50, 100, 200, 300], # size of text chunk (it influences the context-awareness)
-  chunk_overlap: [0, 20, 40, 50], # overlapping (it influences the coherence of the entire chain of chunks)
-  top_k: [1, 2, 3, 4, 5],           # number of retrieved chunks
+  chunk_overlap: [0, 20, 40, 50],  # overlapping (it influences the coherence of the entire chain of chunks)
+#  top_k: [1, 2, 3, 4, 5],         # number of retrieved chunks
   top_k: [1],
   iteration: 1..4,
 #  embedding_model: ["all-MiniLM-L6-v2", "text-embedding-3-small"]
@@ -71,7 +71,7 @@ space.func(:add, :context_length) { |v| v.retrieved_context.length }
 
 # Compute the entire PBB
 space.func(:run, progress: true, title: "Profiling RAG in #{space.size} runs")
-space.output(format: :csv, file: "./examples/17_rag_optimization/space.csv")
+space.output(format: :csv, file: "./examples/practical/17_rag_optimization/space.csv")
 space.output
 
 report = space.fold(:iteration, func: :accuracy) { |v| Stdlib.average(v).round(2) }
@@ -88,4 +88,3 @@ puts "Heatmap saved to ./rag_tuning_viz.html"
 report.output
 # Morris analysis: which parameter influences RAG accuracy most - model, chunk size, or top_k?
 report.analyzer(:morris, trajectories: 10, step: 0.4, seed: 42).output(func: :accuracy, format: :markdown)
-

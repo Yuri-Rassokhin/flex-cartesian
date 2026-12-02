@@ -18,8 +18,10 @@ Gem::Specification.new do |spec|
   spec.add_dependency "progressbar", "~> 1.13"
   spec.add_dependency "method_source", "~> 1.0"
   spec.add_dependency "csv"
-  spec.add_dependency "roo"
+  spec.add_dependency "roo", "~> 2.10"
   spec.add_dependency "ast"
+  spec.add_development_dependency "minitest", "~> 5.16"
+  spec.add_development_dependency "rake", "~> 13.0"
 
   spec.required_ruby_version = '>= 3.0'
 

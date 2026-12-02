@@ -1,4 +1,5 @@
 module FlexCartesianVisualization
+  require "cgi"
   require "csv"
   require "json"
   require "tempfile"
@@ -22,19 +23,19 @@ module FlexCartesianVisualization
                 name_prefix: nil,
                 name_verbose: true
                )
-    raise "X-axis of visualization cannot be empty" unless x
-    
-    funcs = Array(func).map(&:to_s)
-    raise "Functions of visualization cannot be empty" if funcs.empty?
+    raise ArgumentError, "X-axis of visualization cannot be empty" unless x
+    raise ArgumentError, "Y-axis of visualization cannot be empty" unless y
 
-    # if colors aren't specified, we'll pick them based on theme
+    funcs = Array(func).map(&:to_s)
+    raise ArgumentError, "Functions of visualization cannot be empty" if funcs.empty?
+
     actual_font_color = font_color || (text == :dark ? '#333333' : '#edf5ff')
     actual_grid_color = grid_color || (text == :dark ? 'rgba(0,0,0,0.15)' : 'rgba(255,255,255,0.15)')
 
     # generate name of the visualization as HTML title tag
-    name = ""
-    name = name_prefix unless name_prefix.nil?
-    name = name + "#{func} by #{x} and #{y}" if name_verbose
+    name = name_prefix.nil? ? "" : name_prefix.to_s
+    name += "#{funcs.join(', ')} by #{x} and #{y}" if name_verbose
+    name = "Surface Plot" if name.empty?
 
     case format
     when :html
@@ -56,7 +57,7 @@ module FlexCartesianVisualization
         name: name
       )
     else
-      raise "Incorrect visualize format #{format}"
+      raise ArgumentError, "Incorrect visualize format #{format}"
     end
   end
 
@@ -76,10 +77,16 @@ module FlexCartesianVisualization
                     colorscale:,
                     name:
                    )
-    temp_file = Tempfile.new
-    output(format: :csv, file: temp_file)
-    table = CSV.read(temp_file, headers: true, col_sep: ";")
-    temp_file.unlink
+    temp_file = Tempfile.new(['flex_cartesian_viz', '.csv'])
+    temp_path = temp_file.path
+    temp_file.close
+
+    begin
+      output(format: :csv, file: temp_path)
+      table = CSV.read(temp_path, headers: true, col_sep: ";")
+    ensure
+      temp_file.unlink
+    end
 
     headers = table.headers.map { |h| h&.strip }
 
@@ -145,7 +152,7 @@ module FlexCartesianVisualization
         showscale: index == 0 ? show_legend : false,
         colorscale: colorscale,
         contours: {
-          x: { show: show_grid, color: '#ffffff', width: 1 }, # 'color' is hardcoded to white - TODO: make it tunable
+          x: { show: show_grid, color: '#ffffff', width: 1 },
           y: { show: show_grid, color: '#ffffff', width: 1 }
         }
       }
@@ -159,13 +166,14 @@ module FlexCartesianVisualization
     plot_title = show_plot_title ? "title: #{JSON.generate("#{combined_func_names} (#{x}, #{y})")}," : "title: '',"
 
     plotly_bg = bg_color == 'transparent' ? 'rgba(0,0,0,0)' : bg_color
+    escaped_title = CGI.escapeHTML(name)
 
     html = <<~HTML
       <!DOCTYPE html>
       <html>
       <head>
         <meta charset="UTF-8">
-        <title>#{name}</title>
+        <title>#{escaped_title}</title>
         <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
         <style>
           html, body {
@@ -192,16 +200,16 @@ module FlexCartesianVisualization
             #{plot_title}
             paper_bgcolor: '#{plotly_bg}',
             plot_bgcolor: '#{plotly_bg}',
-            font: { color: '#{font_color}' }, // Применяется ко всему тексту (заголовок, названия осей, значения)
+            font: { color: '#{font_color}' },
             scene: {
             #{aspect_mode_js}
               xaxis: {
                 title: #{JSON.generate(x)},
                 showgrid: #{grid_flag},
                 zeroline: #{grid_flag},
-                gridcolor: '#{grid_color}', // Цвет линий сетки
-                zerolinecolor: '#{grid_color}', // Цвет нулевой линии
-                linecolor: '#{grid_color}', // Цвет линии самой оси
+                gridcolor: '#{grid_color}',
+                zerolinecolor: '#{grid_color}',
+                linecolor: '#{grid_color}',
                 #{range_mode_js}
               },
               yaxis: {

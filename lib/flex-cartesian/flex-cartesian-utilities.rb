@@ -2,112 +2,93 @@ require 'set'
 
 module FlexCartesianUtilities
 
-  # TODO: .index is O(N), better optimize it using intermediate Hash
   # vector commands
   def vector(command:, vector:, dimension: nil, offset: 1)
+    v_hash = vector_to(vector, :hash)
+
     case command
     when :index
-      unless dimension
-        @names.map { |dim| vector(command: command, vector: vector, dimension: dim) }
+      if dimension.nil?
+        @names.map { |dim| vector(command: :index, vector: v_hash, dimension: dim) }
       else
-        levels = @dimensions[dimension]
-        raise "Incorrect dimension name" unless levels
-        levels.index(vector[dimension])
+        dim_sym = dimension.to_sym
+        levels = @dimensions[dim_sym]
+        raise ArgumentError, "Incorrect dimension name: #{dimension}" unless levels
+        levels.index(v_hash[dim_sym])
       end
     when :shift
-      # vector = vector_to(v, :hash)
       return nil if dimension.nil?
-      index = vector(command: :index, vector: vector, dimension: dimension)
-      index ? @dimensions[dimension][index + offset] : nil
+      dim_sym = dimension.to_sym
+      idx = vector(command: :index, vector: v_hash, dimension: dim_sym)
+      return nil unless idx
+      target_idx = idx + offset
+      target_idx >= 0 ? @dimensions[dim_sym][target_idx] : nil
     else
-      raise "Incorrect vector command #{command}"
+      raise ArgumentError, "Incorrect vector command #{command}"
     end
   end
 
-# obtain value of the given function on a given vector from parameter space
-# modes:
-# :enforce - recompute function value
-# :reuse - fetch previously computed value or drop error if there isn't one
-# :lazy - recompute if there's no precomputed value or reuse if there's one
-def value(v, function:, mode: :lazy)
-  v_struct = vector_to(v, :struct)
-  v_hash = vector_to(v, :hash)
+  # obtain value of the given function on a given vector from parameter space
+  # modes:
+  # :enforce - recompute function value
+  # :reuse - fetch previously computed value or raise error if missing
+  # :lazy - compute if missing, otherwise reuse precomputed value
+  def value(v, function:, mode: :lazy)
+    fname = function.to_sym
+    raise ArgumentError, "Unknown function: #{fname}" unless @derived.key?(fname)
 
-  res = @results[v_struct][function]
+    v_struct = vector_to(v, :struct)
+    decorate_point(v_struct)
+    v_hash = vector_to(v, :hash)
 
-  case mode
-  when :reuse
-    raise "Value of #{function} function is missing on #{v_hash.inspect} vector" if res.nil?
-    return res
-  when :enforce
-    new_res = @derived[function].call(v_struct)
-    @results[v_struct][function] = new_res
-    return new_res
-  when :lazy
-    new_res = res.nil? ? @derived[function].call(v_struct) : res
-    @results[v_struct][function] = new_res
-    return new_res
-  else
-    raise "Incorrect function recompute mode: #{mode}"
+    @function_results[v_hash] ||= {}
+    has_cached = @function_results[v_hash].key?(fname)
+    cached_val = @function_results[v_hash][fname]
+    fblock = @derived[fname]
+
+    case mode
+    when :reuse
+      raise ArgumentError, "Value of #{fname} function is missing on #{v_hash.inspect} vector" if !has_cached || cached_val.nil?
+      cached_val
+    when :enforce
+      return cached_val if fblock == :materialized
+      new_res = fblock.call(v_struct)
+      @function_results[v_hash][fname] = new_res
+      ensure_dimension_width(fname, new_res)
+      new_res
+    when :lazy
+      if !has_cached || cached_val.nil?
+        return cached_val if fblock == :materialized
+        new_res = fblock.call(v_struct)
+        @function_results[v_hash][fname] = new_res
+        ensure_dimension_width(fname, new_res)
+        new_res
+      else
+        cached_val
+      end
+    else
+      raise ArgumentError, "Incorrect function recompute mode: #{mode}"
+    end
   end
-  res
-end
-
-# NOTE: BAD CONFLICT OF NAME "DIMENSIONS"
-#def dimensions(data = @dimensions, raw: false, separator: ', ', dimensions: true, values: true, lazy: false)
-#  return nil if !dimensions && !values
-
-#  unless data.is_a?(Struct) || data.is_a?(Hash)
-#    raise ArgumentError, "Incorrect type of dimensions: #{data.class}"
-#  end
-
-#  if data.is_a?(Struct)
-#    return nil unless valid?(data)
-
-#    return data.each_pair.map { |k, val|
-#      (dimensions ? "#{k}" : "") +
-#      ((dimensions && values) ? "=" : "") +
-#      (values ? "#{val}" : "")
-#    }.join(separator)
-#  end
-
-#  enum = Enumerator.new do |y|
-#    cartesian(data, lazy: lazy) do |v|
-#      next unless valid?(v)
-#      y << dimensions(v, raw: raw, separator: separator, dimensions: dimensions, values: values, lazy: lazy)
-#    end
-#  end
-
-#  return enum if lazy
-#  enum.to_a.join("\n")
-#end
 
   # Return number of combinations in parameter space, with respect to conditions
   def size
     return 0 unless @dimensions.is_a?(Hash)
 
-    return @plan.size if @plan # TODO: dead code
-
     if @conditions.empty?
-      values = @dimensions.values.map { |dim| dim.is_a?(Enumerable) ? dim.to_a : [dim] }
+      values = @dimensions.values.map { |dim| dim.is_a?(Enumerable) && !dim.is_a?(String) ? dim.to_a : [dim] }
       return 0 if values.any?(&:empty?)
       values.map(&:size).inject(1, :*)
     else
-      size = 0
-      cartesian do |v|
-        next if @conditions.any? { |cond| !cond.call(v) }
-        size += 1
-      end
-      size
+      count = 0
+      cartesian { |_v| count += 1 }
+      count
     end
   end
 
-  # Convert first `limit` combinations of parameter space to array
-  # or convert vector in parameter space to array
-  # with respect to conditions
+  # Convert first `limit` combinations of parameter space to array of coordinate arrays,
+  # or convert a single valid vector in parameter space to coordinate array
   def to_a(data = nil, limit: nil)
-
-    # if no `data` given we assume the data is parameter space
     if data.nil?
       result = []
       cartesian do |v|
@@ -117,10 +98,8 @@ end
       return result
     end
 
-    # otherwise, it's a single vector
-    valid?(data)
-    data.values
+    raise ArgumentError, "Invalid vector #{data.inspect}" unless valid?(data)
+    vector_to(data, :struct).to_a
   end
 
 end
-

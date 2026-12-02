@@ -7,6 +7,7 @@ require 'method_source'
 require 'set'
 require 'logger'
 
+require_relative 'version'
 require_relative 'flex-cartesian/flex-cartesian-core'
 require_relative 'flex-cartesian/flex-cartesian-io'
 require_relative 'flex-cartesian/flex-cartesian-utilities'
@@ -25,7 +26,5 @@ class FlexCartesian
   include FlexCartesianAnalyzer
   include FlexCartesianDeprecations
   include FlexCartesianVisualization
-  include Stdlib
 
 end
-

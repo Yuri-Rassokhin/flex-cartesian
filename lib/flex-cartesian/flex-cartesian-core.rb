@@ -1,6 +1,11 @@
 module FlexCartesianCore
 
-attr_reader :function_results, :derived, :names, :dimensiality, :dimensions, :struct, :levels, :index_show, :log
+attr_reader :function_results, :derived, :names, :dimensiality, :dimensions, :struct, :levels, :raw_size, :index_show, :log
+alias_method :dimensionality, :dimensiality
+
+def values
+  @levels
+end
 
 def index_show
   @index
@@ -8,12 +13,12 @@ end
 
 def initialize(dims = nil, path: nil, format: :json, logger: nil, log_level: Logger::WARN, source: nil, uri: nil, dimensions: nil, separator: ',')
   init_logger(logger: logger, log_level: log_level)
-  
-  # guarantee existence of the cache from the data gets loaded from index/import
+
+  # guarantee existence of the cache before data gets loaded from index/import
   @dimensions_hash = Hash.new { |h, k| h[k] = {} }
-  
+
   init_dimensions(dims, path: path, format: format, source: source, uri: uri, dimensions: dimensions, separator: separator)
-  
+
   update_space_structures
 end
 
@@ -37,7 +42,7 @@ end
     end
   end
 
-def func(command = :print, *names, hide: false, progress: false, title: "Computing function(s)", order: nil, mode: :lazy, &block)
+def func(command = :print, *names, hide: false, progress: false, title: nil, order: nil, mode: :lazy, &block)
   case command
 
   when :add
@@ -61,8 +66,9 @@ def func(command = :print, *names, hide: false, progress: false, title: "Computi
     if @derived.empty?
       puts "(no functions defined)"
     else
-      functions_found = names.empty? ? @derived : @derived.slice(*names)
-      functions_missing = names.empty? ? [] : names - @derived.keys
+      target_names = names.map(&:to_sym)
+      functions_found = target_names.empty? ? @derived : @derived.slice(*target_names)
+      functions_missing = target_names.empty? ? [] : target_names - @derived.keys
 
       functions_found.each do |fname, fblock|
         if fblock == :materialized
@@ -88,12 +94,19 @@ def func(command = :print, *names, hide: false, progress: false, title: "Computi
     end
 
   when :run
-    functions_missing = names.empty? ? [] : names - @derived.keys
-    raise "No function(s) defined: #{functions_missing.join(', ')}" unless functions_missing.empty?
+    target_names = names.map(&:to_sym)
+    functions_missing = target_names.empty? ? [] : target_names - @derived.keys
+    raise ArgumentError, "No function(s) defined: #{functions_missing.join(', ')}" unless functions_missing.empty?
 
-    functions_found = names.empty? ? @derived : @derived.slice(*names)
-    # @function_results ||= {} # probably exccessive
-    cartesian(progress: progress, title: title) { |v| functions_update_value(vector: v, functions: functions_found, mode: mode) }
+    functions_found = target_names.empty? ? @derived : @derived.slice(*target_names)
+    run_title = if !title.nil?
+                  title
+                elsif progress
+                  "Computing function(s)"
+                else
+                  nil
+                end
+    cartesian(progress: progress, title: run_title) { |v| functions_update_value(vector: v, functions: functions_found, mode: mode) }
   else
     raise ArgumentError, "Unknown command for function: #{command.inspect}"
   end
@@ -108,29 +121,30 @@ def cartesian(dims = nil, lazy: false, progress: false, title: nil)
 
   # create actual cartesian product as iterator of all combinations
   values = dimension_values(dimensions)
-  enum = Enumerator.product(*values) 
+  enum = lazy_cartesian_product(values)
   space = lazy ? enum.lazy : enum
 
   # title, if specified, automatically enables progress bar
-  if title.nil?
-    progress_flag = progress
-  else
-    progress_flag = true
-  end
+  progress_flag = !title.nil? || progress
+  bar_title = title || "Iterating over parameter space"
 
   # visualize progress bar, if requested
-  bar = progress_flag ? ProgressBar.create(title: title, total: self.size, format: '%t [%B] %p%% %e') : nil
+  bar = progress_flag ? ProgressBar.create(title: bar_title, total: self.size, format: '%t [%B] %p%% %e') : nil
+
+  target_struct = if dims.nil? || dimensions.equal?(@dimensions)
+                    @struct
+                  else
+                    Struct.new(*dimensions.keys).tap { |sc| sc.include(FlexOutput) }
+                  end
 
   space.each do |combination|
     # create current vector as Struct
-    vector = @struct.new(*combination)
+    vector = target_struct.new(*combination)
     # skip current vector if it doesn't respect space conditions
     next unless fit?(vector)
 
-    # guarantee that functions can refer to one another within cartesian block
-    @derived&.each do |name, block|
-      vector.define_singleton_method(name) { block.call(vector) }
-    end
+    # guarantee that functions can refer to one another within cartesian block with per-vector memoization
+    decorate_point(vector)
 
     # process current vector as Struct
     yield vector
@@ -142,36 +156,37 @@ end
 
   # check if `v` is a valid vector in parameter space, with respect to space conditions
   # vector can be Struct, Hash, or Array. If it's Array, then order of dimensions is assumed from parameter space
-  # this check is computationally aggressive and only makes sense for cmanually constructed vector
   def valid?(v)
-    # DEBUG HERE
-    # check if vector class is recognizable, and names & number of dimensions are aligned with parameter space
     return false unless vector_consistent?(v)
-    # check if vector elements present among their respective dimensional values
-    return false unless vector_to(v, :hash).each_pair.all? { |dim, v| @dimensions[dim].include?(v) }
-    # check if vector respects conditions
+    return false unless vector_to_hash!(v).each_pair.all? { |dim, val| @dimensions[dim].include?(val) }
     fit?(v)
   end
 
 def fit?(v)
-  @conditions.none? { |cond| !cond.call(vector_to(v, :struct)) }
+  return false unless vector_consistent?(v)
+  st = vector_to_struct!(v)
+  decorate_point(st)
+  @conditions.none? { |cond| !cond.call(st) }
 end
 
 def function(vector, function, substitute: 0)
   v_hash = vector_to(vector, :hash)
-  
-  unless @function_results.key?(v_hash) and @function_results[v_hash].key?(function)
+  fname = function.to_sym
+
+  unless @function_results.key?(v_hash) && @function_results[v_hash].key?(fname)
     return substitute
   end
-  
-  @function_results[v_hash][function]
+
+  val = @function_results[v_hash][fname]
+  val.nil? ? substitute : val
 end
 
-# reads from target column using data source created by `data` method
+# reads from target column using data source created by `index` method
 def lookup(vector, target)
+  return nil unless @index
   vec = vector_to(vector, :hash)
   return nil unless @index[vec]
-  @index[vec][target.to_sym] ? @index[vec][target.to_sym] : @index[vec][target.to_s]
+  !@index[vec][target.to_sym].nil? ? @index[vec][target.to_sym] : @index[vec][target.to_s]
 end
 
 # creates cartesian space and index from URI
@@ -179,7 +194,6 @@ end
 def index(source:, uri:, dimensions:, separator: ',')
   @index = {}
   @dimensions ||= {}
-  # initialize empty dimensions
   dimensions.each do |dim|
     @dimensions[dim.to_sym] ||= []
   end
@@ -191,12 +205,13 @@ def index(source:, uri:, dimensions:, separator: ',')
 
     table.each do |row|
       key = dimensions.each_with_object({}) do |dim, hash|
-        value = row[dim].to_s.strip
-        unless @dimensions_hash[dim][value]
-          @dimensions[dim] << value
-          @dimensions_hash[dim][value] = true
+        dim_sym = dim.to_sym
+        value = row[dim_sym].to_s.strip
+        unless @dimensions_hash[dim_sym][value]
+          @dimensions[dim_sym] << value
+          @dimensions_hash[dim_sym][value] = true
         end
-       hash[dim.to_sym] = value
+        hash[dim_sym] = value
       end
       @index[key] = row
     end
@@ -206,56 +221,54 @@ def index(source:, uri:, dimensions:, separator: ',')
     xlsx = Roo::Excelx.new(uri)
     sheet = xlsx.sheet(0)
 
-    # each row is a hash of ALL columns from the XSLX
     data = sheet.parse(headers: true)
-    # skip headers in the first row of XLSX sheet
     data.shift
     data.each do |row|
       next if row.values.all?(&:nil?)
 
-      # index key is an array of dimensional values from the specified dimensions only
-      # this key points to FULL row which is assumed to have values of the future functions
       key = dimensions.each_with_object({}) do |dim, hash|
-        # TODO: XSLX values are converted to string for uniformity with CSV, even though XSLX returns proper types
         value = row[dim.to_s].to_s.strip
         dim_sym = dim.to_sym
         unless @dimensions_hash[dim_sym][value]
           @dimensions[dim_sym] << value
           @dimensions_hash[dim_sym][value] = true
         end
-        hash[dim.to_sym]= value
+        hash[dim_sym] = value
       end
       @index[key] = row
     end
   else
-    raise "Unknown source type #{source}"
+    raise ArgumentError, "Unknown source type #{source}"
   end
 
   self
 end
 
-# TODO: Dimensions can be omitted - in this case, automatically fetch all dimensions from CSV header
-def source(command, vector: nil, target: nil )
+def source(command, vector: nil, target: nil)
   case command
-    when :read
-      return nil if (vector.size == 0 or target.nil?)
-      lookup(vector, target)
-    else
-      @logger.error "Unknown data command `#{command}`"
+  when :read
+    return nil if vector.nil? || (vector.respond_to?(:empty?) && vector.empty?) || target.nil?
+    lookup(vector, target)
+  else
+    raise ArgumentError, "Unknown data command `#{command}`"
   end
 end
 
-  # convert Struct or Array vector to Hash with all checks
+  # convert Struct, Hash, or Array vector to target representation with consistency checks
   def vector_to(v, type)
-    return nil unless vector_consistent?(v)
+    unless vector_consistent?(v)
+      raise ArgumentError, "Vector #{v.inspect} is inconsistent with space dimensions #{@names.inspect}"
+    end
 
     case type
     when :hash
       vector_to_hash!(v)
     when :struct
       vector_to_struct!(v)
+    when :array
+      vector_to_struct!(v).to_a
     else
-      raise "Incorrect target type for vector conversion: #{type}"
+      raise ArgumentError, "Incorrect target type for vector conversion: #{type}"
     end
   end
 
@@ -274,7 +287,7 @@ def dim(command, *dims)
     end
     update_space_structures
   else
-    raise "Incorrect dimension command: #{command}"
+    raise ArgumentError, "Incorrect dimension command: #{command}"
   end
 end
 
@@ -283,13 +296,24 @@ def fold(*dims_to_fold, mode: :flat, func: nil, &block)
   raise ArgumentError, "No dimensions specified for fold" if dims_to_fold.empty?
   raise ArgumentError, "Unknown folding mode `#{mode}`" unless [:flat, :cascade, :hash].include?(mode)
 
-  dims_to_fold.map!(&:to_sym)
+  dims_to_fold = dims_to_fold.map(&:to_sym).uniq
   missing_dims = dims_to_fold - @names
   raise ArgumentError, "Dimensions not found: #{missing_dims.join(', ')}" unless missing_dims.empty?
 
+  remaining_dims_keys = @names - dims_to_fold
+  if remaining_dims_keys.empty?
+    raise ArgumentError, "Cannot fold all dimensions (#{dims_to_fold.join(', ')}): at least one dimension must remain"
+  end
+
   targets = func ? Array(func).map(&:to_sym) : @derived.keys
+  raise ArgumentError, "No functions defined to fold" if targets.empty?
   missing_funcs = targets - @derived.keys
   raise ArgumentError, "Functions not found: #{missing_funcs.join(', ')}" unless missing_funcs.empty?
+
+  # Lazily compute target functions if not computed yet
+  if @function_results.empty? && targets.any? { |t| @derived[t] != :materialized }
+    self.func(:run, *targets, progress: false)
+  end
 
   # MODE: CASCADE
   if mode == :cascade
@@ -301,18 +325,12 @@ def fold(*dims_to_fold, mode: :flat, func: nil, &block)
   end
 
   # MODES: FLAT OR HASH
-  remaining_dims_keys = @names - dims_to_fold
   grouped_data = {}
 
-  # Traverse the space and group the data
-  # NOTE: we intentionally use manual iteration instead of standard .cartesian
-  # As the matter, .cartesian slows things down because of its checks
-  # While we don't need the checks actually, given that we inherit new space from
-  # the parent space which has already been checked in itself
   @function_results.each do |v_hash, funcs_data|
+    next unless fit?(v_hash)
+
     remaining_key = v_hash.slice(*remaining_dims_keys)
-    
-    # If it's :hash mode, we take the folded dimensions strictly in the order they specified in the call
     folded_coords = dims_to_fold.map { |d| v_hash[d] } if mode == :hash
 
     grouped_data[remaining_key] ||= {}
@@ -320,31 +338,31 @@ def fold(*dims_to_fold, mode: :flat, func: nil, &block)
     targets.each do |f|
       if mode == :hash
         grouped_data[remaining_key][f] ||= {}
-        # Save to hash: ['us', :premium] => 120.0 } where keys are folded dimensions, and value is value of the function
         grouped_data[remaining_key][f][folded_coords] = funcs_data[f]
       else
-        # If :flat then we just add it to flat array
         grouped_data[remaining_key][f] ||= []
         grouped_data[remaining_key][f] << funcs_data[f]
       end
     end
   end
 
-  # Calculate the aggregates via the block
   new_function_results = {}
   grouped_data.each do |rem_key, funcs_hash|
     new_function_results[rem_key] = {}
     targets.each do |f|
-      # We pass either Array (if :flat) or Hash (if :hash) to the block
       new_function_results[rem_key][f] = yield(funcs_hash[f], f)
     end
   end
 
-  # Create child space, FlexCartesian
   remaining_dims_hash = @dimensions.slice(*remaining_dims_keys)
   child_space = self.class.new(remaining_dims_hash, logger: @logger, log_level: @logger.level)
 
-  # Inject the materialized data to the child space
+  # Preserve conditions that only depend on remaining dimensions
+  @conditions.each do |cond_block|
+    deps = dimension_deps(cond_block, dims_to_fold)
+    child_space.cond(:set, &cond_block) if deps.empty?
+  end
+
   child_space.send(:inject_materialized_data!, new_function_results)
 
   child_space
@@ -352,73 +370,53 @@ end
 
 # create a child space as a slice of given dimensions (that is, same dimensions but reduced values on given dimensions)
 def where(hash_filters = {}, **kw_filters)
-  filters = hash_filters.merge(kw_filters)
+  filters = (hash_filters || {}).merge(kw_filters)
 
   raise ArgumentError, "No filters provided" if filters.empty?
-  filters = filters.transform_keys(&:to_sym)  
+  filters = filters.transform_keys(&:to_sym)
 
   missing_dims = filters.keys - @names
   raise ArgumentError, "Dimensions not found: #{missing_dims.join(', ')}" unless missing_dims.empty?
 
-  new_function_results = {}
-
-  # Step 1: slice function values
-  @function_results.each do |v_hash, funcs_data|
-    # Check the vector against all the filters
-    match = filters.all? do |dim, condition|
-      val = v_hash[dim]
-      
-      case condition
-      when Range
-        # Attempt to compare as numbers, otherwise as strings
-        val_numeric = Float(val) rescue nil
-        val_numeric ? condition.cover?(val_numeric) : condition.cover?(val.to_s)
-      when Array
-        # Convert to string for a safe search
-        condition.map(&:to_s).include?(val.to_s)
-      when Proc
-        # Execute user-defined lambda
-        condition.call(val)
-      else
-        # Check conventional strict equality
-        val.to_s == condition.to_s
-      end
-    end
-
-    # If the vector has passed the checks, add it to the slice
-    new_function_results[v_hash] = funcs_data.dup if match
-  end
-
-  # Step #2: slice dimensional values
+  # Step 1: slice dimensional values and validate non-empty match
   new_dimensions = {}
   @dimensions.each do |dim_name, values|
     if filters.key?(dim_name)
       condition = filters[dim_name]
-      # We keep only those dimensional values that have passed the filters
-      new_dimensions[dim_name] = values.select do |val|
-        case condition
-        when Range
-          val_numeric = Float(val) rescue nil
-          val_numeric ? condition.cover?(val_numeric) : condition.cover?(val.to_s)
-        when Array
-          condition.map(&:to_s).include?(val.to_s)
-        when Proc
-          condition.call(val)
-        else
-          val.to_s == condition.to_s
-        end
+      matched_values = values.select { |val| match_where_condition?(val, condition) }
+      if matched_values.empty?
+        raise ArgumentError, "Filter for dimension `#{dim_name}` matched no values"
       end
+      new_dimensions[dim_name] = matched_values
     else
-      # If there was no applicable filter for this value, we just keep it
       new_dimensions[dim_name] = values.dup
     end
   end
 
-  # Create a child space with THE SAME dimensions
+  # Step 2: slice computed function values while respecting parent conditions
+  new_function_results = {}
+  @function_results.each do |v_hash, funcs_data|
+    next unless fit?(v_hash)
+
+    match = filters.all? { |dim, condition| match_where_condition?(v_hash[dim], condition) }
+    new_function_results[v_hash] = funcs_data.dup if match
+  end
+
+  # Create child space with the sliced dimensions and preserve parent conditions
   child_space = self.class.new(new_dimensions, logger: @logger, log_level: @logger.level)
-  
-  # Inject all the checked functions to the new space
-  child_space.send(:inject_materialized_data!, new_function_results)
+  @conditions.each { |cond_block| child_space.cond(:set, &cond_block) }
+
+  if !new_function_results.empty?
+    child_space.send(:inject_materialized_data!, new_function_results)
+  elsif !@derived.empty?
+    # Copy uncomputed function definitions when slicing before func(:run)
+    @derived.each do |fname, fblock|
+      next if fblock == :materialized
+      ord = @order.key(fname)
+      hide_flag = @function_hidden.include?(fname)
+      child_space.func(:add, fname, hide: hide_flag, order: ord, &fblock)
+    end
+  end
 
   child_space
 end
@@ -427,56 +425,98 @@ end
 
 private
 
-# For a given array of dimension names, return those that are used in `block` as fields of its iterator
-# This method provides a correctness check in the case we're removing dimensions
-# It allows to determine the functions broken by the dimension removal
-# NOTE: this check will miss any dependencies if executed from IRB
+def match_where_condition?(val, condition)
+  case condition
+  when Range
+    return false if val.nil?
+    val_numeric = Float(val) rescue nil
+    if val_numeric && condition.begin.is_a?(Numeric)
+      condition.cover?(val_numeric)
+    else
+      condition.cover?(val) || condition.cover?(val.to_s)
+    end
+  when Array
+    condition.any? { |item| match_scalar_where_value?(val, item) }
+  when Proc
+    condition.call(val)
+  else
+    match_scalar_where_value?(val, condition)
+  end
+end
+
+def match_scalar_where_value?(val, expected)
+  return val.nil? if expected.nil?
+  return false if val.nil?
+  return true if val == expected
+
+  # Support matching numeric filter against CSV/XLSX string dimension (e.g. "20" vs 20) without equating nil and ""
+  if val.is_a?(String) && (expected.is_a?(Numeric) || expected.is_a?(Symbol))
+    val == expected.to_s
+  elsif expected.is_a?(String) && (val.is_a?(Numeric) || val.is_a?(Symbol))
+    val.to_s == expected
+  else
+    false
+  end
+end
+
+def lazy_cartesian_product(values)
+  return Enumerator.product(*values) if Enumerator.respond_to?(:product)
+
+  Enumerator.new do |yielder|
+    if values.empty?
+      yielder << []
+    elsif values.none?(&:empty?)
+      recurse = lambda do |idx, prefix|
+        if idx == values.size
+          yielder << prefix.dup
+        else
+          values[idx].each do |item|
+            prefix.push(item)
+            recurse.call(idx + 1, prefix)
+            prefix.pop
+          end
+        end
+      end
+      recurse.call(0, [])
+    end
+  end
+end
 
 def check_dimension_deps(dimension_names)
   @derived.each do |func, body|
     deps = dimension_deps(body, dimension_names)
-    @logger.error "Function `#{func}` depends on removed dimension(s): #{deps.join(', ')}" unless deps.empty?
+    @logger.warn "Function `#{func}` depends on removed dimension(s): #{deps.join(', ')}" unless deps.empty?
   end
 
   @conditions.each_with_index do |body, index|
     deps = dimension_deps(body, dimension_names)
-    @logger.error "Condition ##{index} depends on removed dimension(s): #{deps.join(', ')}" unless deps.empty?
+    @logger.warn "Condition ##{index} depends on removed dimension(s): #{deps.join(', ')}" unless deps.empty?
   end
 end
 
-
-
 def dimension_deps(block, dimension_names)
+  return [] if block == :materialized || !block.respond_to?(:parameters)
+
   require 'ast'
 
-  # Get AST of the function body
-  ast = RubyVM::AbstractSyntaxTree.of(block)
+  ast = RubyVM::AbstractSyntaxTree.of(block) rescue nil
   return [] unless ast
 
-  # Get the name of iterator based on parameters of the block
-  # block.parameters returns something like [[:opt, :v]] or [[:req, :vector]]
-  # We simply take the first argument
-  iterator_var_name = block.parameters.first&.last 
+  iterator_var_name = block.parameters.first&.last
   return [] unless iterator_var_name
 
   found_dimensions = []
 
-  # Traverse the AST recursively
   search = ->(node) do
     return unless node.is_a?(RubyVM::AbstractSyntaxTree::Node)
 
-    # We are interested in :call only
     if node.type == :CALL
-      receiver = node.children[0]     # Object called
-      method_name = node.children[1]  # What method is called , such as :size
+      receiver = node.children[0]
+      method_name = node.children[1]
 
-      # Main criteria:
-      # - Object of the call exists
-      # - It is a local variable :LVAR
-      # - Its name is identical to the iterator's name, such as :v
-      is_iterator_receiver = receiver && 
-                             receiver.is_a?(RubyVM::AbstractSyntaxTree::Node) && 
-                             [:LVAR, :DVAR].include?(receiver.type) && 
+      is_iterator_receiver = receiver &&
+                             receiver.is_a?(RubyVM::AbstractSyntaxTree::Node) &&
+                             [:LVAR, :DVAR].include?(receiver.type) &&
                              receiver.children[0] == iterator_var_name
 
       if is_iterator_receiver && dimension_names.include?(method_name)
@@ -484,11 +524,9 @@ def dimension_deps(block, dimension_names)
       end
     end
 
-    # Recursively traverse nested nodes
     node.children.each { |child| search.call(child) }
   end
 
-  # Search and return unique findings
   search.call(ast)
 
   found_dimensions.uniq
@@ -498,52 +536,45 @@ end
 def function_results_immerse
   return if @function_results.empty?
 
-  # check if dimensions were added or removed
   change = @function_results.first.first.size - @dimensiality
 
   return if change == 0
-  
+
   if change > 0
-    # dimensions were removed
     removed_dimensions = @function_results.first.first.keys - @names
     check_dimension_deps(removed_dimensions)
-    # NOTE: When we reduce dimensiality, then vectors as keys of function_results cease to be unique!
-    # NOTE: As a new-unique vector key appear, Ruby just silently rewrite the same hash entry
-    # NOTE: Having said this, only the _last_ function value will survive!
     @function_results.transform_keys! { |vector| vector.except(*removed_dimensions) }
   else
-    # dimensions were added
-    # as hash elements are added in order, to the end of hash, we take the `change` of last elements in @dimensiality
-    # and - by agreement - we take the first dimensional values for each added dimension
     new_dimensions = @names - @function_results.first.first.keys
-    # this is a hash of added dimensions with only first dimensional value for each dimension
-    new_first_values = @dimensions.slice(*new_dimensions).transform_values!(&:first)
-    # Immerse existing vectors to higher-dimensiality space by adding new dimensions with their first values
-    # Note: this implies that existing functions will be defined in the immerse sub-space, and nil in the rest of the new space
+    new_first_values = @dimensions.slice(*new_dimensions).transform_values(&:first)
     @function_results.transform_keys! { |vector| vector.merge(new_first_values) }
   end
 end
 
 # For a given subset of space functions, update their values in a given vector
-def functions_update_value(vector: , functions: , mode: )
+def functions_update_value(vector:, functions:, mode:)
   v = vector_to(vector, :hash)
   @function_results[v] ||= {}
+  results = @function_results[v]
+
+  if mode == :enforce
+    functions.each do |fname, block|
+      results.delete(fname) unless block == :materialized
+    end
+  end
 
   functions.each do |fname, block|
-    @function_results[v] ||= {}
-    results = @function_results[v]
-
     case mode
     when :enforce
-      results[fname] = block.call(vector)
+      results[fname] = block.call(vector) unless block == :materialized
 
     when :reuse
       unless results.key?(fname)
-        raise ArgumentError, "Compute mode #{mode} requires function #{fname} to have value in #{vector_to(vector, :array).inspect}"
+        raise ArgumentError, "Compute mode #{mode} requires function #{fname} to have value in #{v.inspect}"
       end
 
     when :lazy
-      unless results.key?(fname)
+      if !results.key?(fname) && block != :materialized
         results[fname] = block.call(vector)
       end
 
@@ -559,7 +590,7 @@ def update_space_structures
   update_dimensional_structures
   update_conditional_structures
   update_functional_structures
-end 
+end
 
 def init_logger(logger:, log_level:)
   @logger = logger || Logger.new($stdout)
@@ -568,28 +599,19 @@ def init_logger(logger:, log_level:)
   @logger.formatter = proc do |severity, _datetime, _progname, msg|
     "#{severity}: #{msg}\n"
   end
-
-  # make this logger instance kill the program if severity is error or worse
-  def @logger.add(severity, message = nil, progname = nil, &block)
-    super
-    raise SystemExit.new(1, message || progname) if severity >= Logger::ERROR
-  end
-
 end
 
 def init_dimensions(dims, path:, format:, source:, uri:, dimensions:, separator:)
-  # get hash of dimensions: name => array of dimensional values
   if dims && path
-    raise "Cannot specify both dimensions and path to dimensions"
+    raise ArgumentError, "Cannot specify both dimensions and path to dimensions"
   elsif dims
     @dimensions = dims
   elsif path
     import(path, format: format)
   else
-    # finally, we read entire space from URI
-    raise "Missing data source type" if source.empty?
-    raise "Missing data URI" if uri.empty?
-    raise "Missing data dimensions" if dimensions.empty?
+    raise ArgumentError, "Missing data source type" if source.nil? || source.to_s.empty?
+    raise ArgumentError, "Missing data URI" if uri.nil? || uri.to_s.empty?
+    raise ArgumentError, "Missing data dimensions" if dimensions.nil? || dimensions.empty?
     index(source: source, uri: uri, dimensions: dimensions, separator: separator)
   end
 end
@@ -597,127 +619,111 @@ end
 def update_dimensional_structures
   @dimensions = normalize_dimensions(@dimensions)
 
-  # internal structure that allows us to quickly check if we're adding new or existing dimensional value
-  # such hash is O(1) to the contrast with straightforward .include? which is O(n) and VERY slow on huge tables
   @dimensions_hash ||= Hash.new { |h, k| h[k] = {} }
 
-  # array of arrays of dimension values (not a Cartesian product yet)
   @levels = dimension_values(@dimensions)
-  # total size of Cartesian space (number of vectors, that is, ALL combinations, ignoring conditions)
-  @raw_size = @levels.map(&:size).inject(:*)
-  # array of dimension names
+  @raw_size = @levels.map(&:size).inject(1, :*)
   @names = @dimensions.keys
-  # internal structure: for each dimension, minimal textual width that fits all values in this dimension - required for table output
-  # the width is determined for each actual dimension and for each function
+  @default_width = 10
+
   if @dimension_widths.nil?
     @dimension_widths = @names.zip(dimension_widths).to_h
   else
     @dimension_widths.update(@names.zip(dimension_widths).to_h)
   end
-  # however, we must remove widths of removed dimensions or functions
-#  @dimension_widths.keep_if { |k,_| @dimensions.key?(k) || @derived.key?(k) }
-  @default_width = 10
 
-  # define class for a vector represented as Struct, to be able to access its elements using `.<dimension_name>`
-  # NOTE: this class must be unique - otherwise, Struct objects as Hash keys won't coincide for different Struct classes
-  # even if fields of such structs are identical
   @struct = Struct.new(*@names).tap { |sc| sc.include(FlexOutput) }
-  
-  # number of dimensions of parameter space
   @dimensiality = @names.size
 end
 
 def update_conditional_structures
-  # array of conditions for valid vectors in parameter space
   @conditions ||= []
 end
 
 def update_functional_structures
-  # functions in parameter space
   @derived ||= {}
-  # ordering of the functions
   @order ||= { first: nil, last: nil }
-  # Hash: instance of @struct vector => { fname => value }
   @function_results ||= {}
   function_results_immerse
   @function_hidden ||= Set.new
 end
 
-# create tabular widths for basic dimensions (that is, excluding functions)
 def dimension_widths
   @dimensions.map do |dim, values|
-    max_width = ([dim.to_s] + values).inject(0) do |max, e|
+    ([dim.to_s] + values).inject(0) do |max, e|
       len = e.to_s.length
       len > max ? len : max
     end
   end
 end
 
-# update tabular width of a dynamic dimension (i.e., function)
-# to be called wherever you expect new dimension or a new dimensional value to appear
 def ensure_dimension_width(name, value = nil)
-  raise "Dimension name is empty" unless name
+  raise ArgumentError, "Dimension name is empty" unless name
 
-  if value == nil # adding new dynamic dimension with default width, if not added before
-    @dimension_widths[name] = @default_width unless @dimension_widths[name]
-    else
-      value.to_s.size > @dimension_widths[name] # adding new value of a dynamic dimension
-    @dimension_widths[name] = value.to_s.size
+  key = name.to_sym
+  min_header = [key.to_s.size, @default_width || 10].max
+  @dimension_widths[key] ||= min_header
+
+  unless value.nil?
+    val_len = value.is_a?(String) ? value.size : value.inspect.size
+    @dimension_widths[key] = val_len if val_len > @dimension_widths[key]
   end
 end
 
-# convert dimensional values to array, for conformity
   def normalize_dimensions(dimensions)
-    dimensions.transform_values do |values|
-      values.is_a?(Enumerable) && !values.is_a?(String) ? values.to_a : [values]
+    raise ArgumentError, "Dimensions must be a Hash" unless dimensions.is_a?(Hash)
+    dimensions.each_with_object({}) do |(k, values), acc|
+      acc[k.to_sym] = values.is_a?(Enumerable) && !values.is_a?(String) ? values.to_a : [values]
     end
   end
 
   def dimension_values(dimensions)
-    # array of arrays of dimensional values, not a cartesian product yet
-    res = dimensions.values.map { |dim| dim.is_a?(Enumerable) ? dim.to_a : [dim] }
-    # check if any dimension has no values
-    res.each { |dim| raise "dimension cannot be empty: ``" if dim.empty? }
-    res
+    dimensions.map do |dim_name, dim|
+      arr = dim.is_a?(Enumerable) && !dim.is_a?(String) ? dim.to_a : [dim]
+      raise ArgumentError, "Dimension cannot be empty: `#{dim_name}`" if arr.empty?
+      arr
+    end
   end
 
-  def add_function(name, order: nil , &block)
+  def add_function(name, order: nil, &block)
     raise ArgumentError, "Block required" unless block_given?
-    if reserved_function_names.include?(name.to_sym)
+    sym = name.to_sym
+    if reserved_function_names.include?(sym)
       raise ArgumentError, "Function name '#{name}' has been already added"
-    elsif reserved_struct_names.include?(name.to_sym)
+    elsif reserved_struct_names.include?(sym)
       raise ArgumentError, "Name '#{name}' has been reserved for internal method, you can't use it for a function"
     end
     if order == :last
-      @derived[name.to_sym] = block # add to the tail of the hash
-      @order[:last] = name.to_sym
+      @derived[sym] = block
+      @order[:last] = sym
     elsif order == :first
-      @derived = { name.to_sym => block }.merge(@derived) # add to the head of the hash
-      @order[:first] = name.to_sym
-    elsif order == nil
-      if @order[:last] != nil
+      @derived = { sym => block }.merge(@derived)
+      @order[:first] = sym
+    elsif order.nil?
+      if !@order[:last].nil?
         last_name = @order[:last]
         last_body = @derived[last_name]
-        @derived.delete(@order[:last]) # remove the tail of the hash
-        @derived[name.to_sym] = block # add new function to the tail of the hash
-        @derived[last_name] = last_body # restore :last function in the tail of the hash
+        @derived.delete(last_name)
+        @derived[sym] = block
+        @derived[last_name] = last_body
       else
-        @derived[name.to_sym] = block
+        @derived[sym] = block
       end
     else
       raise ArgumentError, "unknown function order '#{order}'"
     end
-  ensure_dimension_width(name)
+    ensure_dimension_width(sym)
   end
 
   def remove_function(name)
-    @derived.delete(name.to_sym)
-    @order[:last] = nil if @order[:last] == name.to_sym
-    @order[:first] = nil if @order[:first] == name.to_sym
+    sym = name.to_sym
+    @derived.delete(sym)
+    @order[:last] = nil if @order[:last] == sym
+    @order[:first] = nil if @order[:first] == sym
   end
 
   def reserved_struct_names
-    (base_struct_methods = Struct.new(:dummy).methods(false) + Struct.new(:dummy).instance_methods(false)).uniq
+    (Struct.new(:dummy).methods(false) + Struct.new(:dummy).instance_methods(false)).uniq
   end
 
   def reserved_function_names
@@ -725,76 +731,93 @@ end
   end
 
   def decorate_point(v)
+    core = self
     @derived&.each do |name, block|
-      v.define_singleton_method(name) { block.call(v) }
+      v.define_singleton_method(name) do
+        core.send(:evaluate_point_function, v, name, block)
+      end
     end
     v
+  end
+
+  def evaluate_point_function(v, name, block)
+    if v.members == @names
+      v_h = vector_to_hash!(v)
+      if @function_results.key?(v_h) && @function_results[v_h].key?(name)
+        return @function_results[v_h][name]
+      end
+      return nil if block == :materialized
+
+      val = block.call(v)
+      @function_results[v_h] ||= {}
+      @function_results[v_h][name] = val
+      ensure_dimension_width(name, val)
+      val
+    else
+      return nil if block == :materialized
+      block.call(v)
+    end
   end
 
   def log
     @logger
   end
 
-  # convert Struct or Array vector to Hash, keeping order of dimension names as it is in parameter space
-  # Note: conditions and dimension consistency are NOT respected
   def vector_to_hash!(v)
-    return v if v.is_a?(Hash)
-
-    if v.is_a?(Array)
+    if v.is_a?(Hash)
+      @names.each_with_object({}) do |n, h|
+        h[n] = v.key?(n) ? v[n] : v[n.to_s]
+      end
+    elsif v.is_a?(Array)
       @names.zip(v).to_h
     elsif v.is_a?(Struct)
       v.members.zip(v.values).to_h
     else
-      raise "Incorrect vector type `#{v.class}`"
+      raise ArgumentError, "Incorrect vector type `#{v.class}`"
     end
   end
 
-  # convert Hash or Array vector to Struct, keeping order of dimension names as it is in parameter space
-  # Note: conditions and dimension consistency are NOT respected
   def vector_to_struct!(v)
-    return v if v.is_a?(Struct)
-
-    if v.is_a?(Array)
+    if v.is_a?(Struct) && v.class == @struct
+      v
+    elsif v.is_a?(Struct)
+      h = v.members.zip(v.values).to_h
+      @struct.new(*@names.map { |n| h[n] })
+    elsif v.is_a?(Array)
       @struct.new(*v)
     elsif v.is_a?(Hash)
-      @struct.new(*v.values)
+      @struct.new(*@names.map { |n| v.key?(n) ? v[n] : v[n.to_s] })
     else
-      raise "Incorrect vector type `#{v.class}`"
+      raise ArgumentError, "Incorrect vector type `#{v.class}`"
     end
   end
 
-  # check consistency of the vector internal structure relatively to parameter space
-  # Note: conditions are NOT checked
   def vector_consistent?(v)
-    raise "Incorrect vector type `#{v.class}`" unless v.is_a?(Enumerable)
-    raise "Incorrect dimensionality of vector '#{v.inspect}'" unless vector_to_hash!(v).size == @dimensiality
-    raise "Incorrect vector dimensions #{v.keys.inspect}" unless @names.to_set == vector_to_hash!(v).keys.to_set
-    true
+    case v
+    when Array
+      v.size == @dimensiality
+    when Struct
+      v.members.size == @dimensiality && v.members.to_set == @names.to_set
+    when Hash
+      v.size == @dimensiality && v.keys.map(&:to_sym).to_set == @names.to_set
+    else
+      false
+    end
   end
-
-def add_dimension(dim)
-  raise "Incorrect description of the dimension #{dim.inspect}, Hash required" unless dim.is_a(Hash)
-  @dimensions << dim
-end
 
 def inject_materialized_data!(data_hash)
   @function_results = data_hash
-  
-  # Unless the space is empty, take function keys from the first vector
+
   return if data_hash.empty?
-  
+
   functions = data_hash.first.last.keys
-  
+
   functions.each do |func_name|
-    # mark the function as static, so that AST checker and print methods would know why the function has no body
     @derived[func_name] = :materialized
     @function_hidden.delete(func_name)
-    
-    # initialize column widths for the future output
     ensure_dimension_width(func_name)
   end
 
-  # apply column widths
   data_hash.each do |_vector, funcs|
     funcs.each do |f_name, f_val|
       ensure_dimension_width(f_name, f_val)
@@ -803,4 +826,3 @@ def inject_materialized_data!(data_hash)
 end
 
 end
-

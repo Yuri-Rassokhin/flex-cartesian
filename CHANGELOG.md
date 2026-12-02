@@ -1,15 +1,27 @@
 # Changelog
 
+## 2.1.2 - 2026-12-01
+### Fixed
+- Fixed `FlexCartesian::VERSION` loading and resolved `module` vs `class` declaration conflict in `lib/version.rb`
+- Restored silent execution when `func(:run, progress: false)` is called without an explicit progress bar title
+- Added per-vector memoization when functions reference upstream functions (`v.<func>`) inside `cartesian` and `func(:run)`
+- Fixed materialized aggregate functions (`.fold` / `.where`) when accessed via `cartesian` vectors, `value`, or `dim(:del)` AST inspection
+- Preserved parent space `@conditions` and type-safe filter matching in `.where`
+- Fixed `FlexCartesianUtilities#value` cache lookup, `vector_to_struct!` key ordering on `Hash` inputs, boolean `valid?` checks, and `ensure_dimension_width` max-width tracking
+- Fixed schema refresh on repeated `.import`, `Symbol` support in `YAML.safe_load`, `limit:` handling in `.output`, and trailing delimiter in `table_output` CSV export
+- Fixed `nil` handling in `Stdlib` numeric helpers and multi-function HTML `<title>` formatting in `.visualize`
+- Preserved Ruby `>= 3.0` compatibility (`Enumerator.product` fallback, `Morris::Edge` keyword initialization, and `roo ~> 2.10` constraint)
+
 ## 2.1.0 - 2026
-## Fixed
+### Fixed
 - More concise semantics of multiple formatting flags
-## Added
+### Added
 - Method .fold for the transformation of space functions against folded dimensions
 - .fold supports three folding modes for mult-dimensional folding
 - Method .where for the slicing of a space
 
 ## 2.0.1 - 2026-06-20
-## Added
+### Added
 - Dynamic dimensions (adding/removing)
 - Interactive HTML heatmaps
 - Connecting parameter space to external data sources
@@ -25,53 +37,29 @@
 
 ## 1.3.0 - 2025-08-19
 ### Added
-- .func accepts flag order:
+- Export to CSV format
+- Export to Markdown format
+- Import from JSON
+- Import from YAML
 
 ## 1.2.2 - 2025-07-28
+### Fixed
+- Minor bugs in tabular alignment
+
+## 1.2.1 - 2025-07-27
 ### Added
-- .dimensions functionality extended to more granular formatting
+- Ordering of functions (`:first` and `:last`)
 
-## 1.2.1 - 2025-07-28
-### Fixed
-- When adding function, check if its namesake exists
+## 1.2 - 2025-07-22
+### Added
+- Hidden functions (`hide: true`)
+- Tabular `output` method
 
-## 1.2 - 2025-07-23
-## Added
-- Optional progress bar to the function command :run
-
-## 1.1 - 2025-07=22
-### Fixed
-- Dependencies
+## 1.1 - 2025-07-22
+### Added
+- User-defined functions (`func`)
+- Space conditions (`cond`)
 
 ## 1.0 - 2025-07-14
 ### Added
-- Optional flad for hiding function from output
-
-### Fixed
-- Simplified default parameters
-- Unified umbrella method for handling functions
-- Initialization directly from file of dimensions
-
-## 0.2 - 2025-07-12
-### Added
-- Logical conditions on Cartesian space
-
-## 0.1.9 - 2025-07-08
-### Fixed
-- Documentation
-
-### Added
-- Unified methods for import and export
-- JSON and YAML can be imported, not only exported
-- Functions can be removed
-- Minor changes in default values of named parameters
-
-## 0.1.8 - 2025-07-07
-### Fixed
-- Documentation
-
-## 0.1.7 - 2025-07-07
-### Added
-- Support for calculated functions on dimensions via `add_function(name, &block)`
-- Calculated functions now show up in `.output`
-
+- Initial release of FlexCartesian enumerator
