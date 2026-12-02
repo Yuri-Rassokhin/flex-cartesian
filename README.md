@@ -65,13 +65,14 @@ Conventional parameter space analysis takes the existence of parameter values an
 
 Additionally, FlexCartesian implements PBB via a highly expressive Ruby-based DSL. This allows you to execute powerful concepts in just a single line of code, natively integrating all the flexibility and elegance of Ruby.  
 
+<a id="example"></a>
 ## Example #1: Avoiding semantic shift in ChatGPT
 
 Suppose we want to find the optimal operating mode for ChatGPT—specifically, the ranges of `temperature` and `tokens` where the model gives stable, consistent answers to repeated questions. A lack of stability is known as _semantic shift,_ which is crucial to avoid in fields like law or science, where an AI assistant must provide reliable answers based on a strict corpus of documents.
 
 Perhaps, we want to find optimal operating mode of ChatGPT - specifically, the ranges of its temperature and tokens where ChatGPT gives stable and consistent answers to repeated question. The lack of such stability is called semantic shift, which is crucial to avoid in such fields as law or science, where AI assistant must provide very stable answers based on a given corpus of documents.
 
-While you can run [this example](https://github.com/Yuri-Rassokhin/flex-cartesian/tree/main/examples/13_chatgpt_semantic_shift) yourself, here's how FlexCartesian determines a semantic-shift-free operating mode, step by step.
+While you can run [this example](https://github.com/Yuri-Rassokhin/flex-cartesian/tree/main/examples/practical/04_llm_semantic_shift/) yourself, here's how FlexCartesian determines a semantic-shift-free operating mode, step by step.
 
 Enable FlexCartesian:
 
